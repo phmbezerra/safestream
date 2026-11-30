@@ -141,6 +141,25 @@ export function createApp({
     if(req.method==='POST'&&parts[3]==='join'){const m=store.join(r,user,(await read(req)).invite);return json(res,200,{roomId:r.id,role:m.role});}
     if(req.method==='POST'&&parts[3]==='invites'){store.requireMember(r,user);return json(res,201,{invite:store.invite(r,user)});}
     if(req.method==='GET'&&parts.length===3){const m=store.requireMember(r,user);return json(res,200,{roomId:r.id,ownerId:r.ownerId,role:m.role,members:[...r.members.values()]});}
+    // T-16B1: self-leave is viewer-only; no client-supplied target identity.
+    if(req.method==='POST'&&parts[3]==='leave'&&parts.length===4){
+     const body=await read(req);
+     if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==0)
+      throw Object.assign(new Error('Leave accepts no fields'),{status:400});
+
+     // Recheck after awaiting the body: Emergency Stop/revocation may race.
+     const activeRoom=store.get(r.id);
+     const member=store.requireMember(activeRoom,user);
+     const shouldCloseMedia=member.role==='viewer';
+     try {
+      return json(res,200,store.leave(activeRoom,user));
+     } finally {
+      // On persistence failure, leave() still revokes access in memory.
+      // Therefore legacy media must also be closed even if the API returns 503.
+      if(shouldCloseMedia&&!activeRoom.members.has(user.id))
+       mediaGateway.revoke(activeRoom.id,user.id);
+     }
+    }
     if(req.method==='POST'&&parts[3]==='emergency-stop'&&parts.length===4){
      let result;
      try {

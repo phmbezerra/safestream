@@ -107,6 +107,55 @@ export function createStore({ stateFile = null } = {}) {
     for (const [id, peer] of r.peers)
       if (peer.readyState === 1) peer.send(JSON.stringify({type:'peer-revoked',id:targetId,reason:'membership-revoked'}));
   }
+  // T-16B1: a viewer can leave without asking the room owner.
+  // Different from a local browser Disconnect: membership is revoked on the server.
+  function leave(r, actor) {
+    if (rooms.get(r.id) !== r)
+      throw Object.assign(new Error('Room not found'), {status:404});
+
+    const member = requireMember(r, actor);
+    if (r.ownerId === actor.id || member.role !== 'viewer')
+      throw Object.assign(new Error('Owner must use Emergency Stop'), {status:403});
+
+    let persistenceError = null;
+    try {
+      durable(next => {
+        const roomState = next.rooms.find(item => item.id === r.id);
+        if (!roomState || !roomState.members.some(item => item.id === actor.id))
+          throw new Error('Member missing from durable state');
+        roomState.members = roomState.members.filter(item => item.id !== actor.id);
+      });
+    } catch (error) {
+      // T-16B1 is safety-first: revoke in memory even when persistence fails.
+      // T-14 startup recovery separately rejects/restores no old room grants.
+      persistenceError = error;
+    }
+
+    r.members.delete(actor.id);
+    const ws = r.peers.get(actor.id);
+    if (ws) {
+      try {
+        if (ws.readyState === 1)
+          ws.send(JSON.stringify({type:'self-left', reason:'self-leave'}));
+        ws.close(4003, 'Left room');
+      } catch {}
+    }
+    r.peers.delete(actor.id);
+    for (const peer of r.peers.values()) {
+      try {
+        if (peer.readyState === 1)
+          peer.send(JSON.stringify({type:'peer-revoked', id:actor.id, reason:'self-leave'}));
+      } catch {}
+    }
+
+    if (persistenceError)
+      throw Object.assign(new Error(
+        'Self-leave not persisted. Membership blocked in memory only; restart recovery required.'
+      ), {status:503});
+
+    return {left:true, roomId:r.id};
+  }
+
   // T-14: emergency stop blocks authorization even on disk failure.
   function emergencyStop(r, actor) {
     if (r.ownerId !== actor.id)
@@ -170,5 +219,5 @@ export function createStore({ stateFile = null } = {}) {
     return {stopped:true, roomId:r.id};
   }
 
-  return {sessions, rooms, identity, session, room, get, requireMember, invite, join, revoke, emergencyStop};
+  return {sessions, rooms, identity, session, room, get, requireMember, invite, join, revoke, leave, emergencyStop};
 }
